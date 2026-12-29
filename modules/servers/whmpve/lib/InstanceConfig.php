@@ -2,8 +2,80 @@
 declare(strict_types=1);
 namespace Whmpve;
 
+use WHMCS\Database\Capsule as DB;
+
 final class InstanceConfig
 {
+    public static function sync(array $instance,array $spec,array $config,bool $syncRate): array
+    {
+        if (!$instance['applied'] || !empty($config['lock'])) { return $spec; }
+        $next=$spec;
+        $lxc=$instance['kind']==='lxc';
+        $hostname=$config[$lxc ? 'hostname' : 'name'] ?? '';
+        if (!preg_match('/^[a-zA-Z0-9][a-zA-Z0-9.-]{0,62}$/D',$hostname)) { $hostname=$instance['hostname']; }
+        if (($config['sockets'] ?? 1)==1 && empty($config['vcpus']) && isset($config['cores'])
+            && $config['cores']>=1 && $config['cores']<=128) {
+            $next['cores']=(int)$config['cores'];
+            $limit=(float)($config['cpulimit'] ?? 0);
+            $next['cpu_limit']=$limit>0 ? min($limit,$next['cores']) : $next['cores'];
+        }
+        if (preg_match('/^(?:current=)?(\d+)(?:,|$)/',(string)($config['memory'] ?? ''),$memory)
+            && $memory[1]>=32 && $memory[1]<=1048576) {
+            $next['memory_mib']=(int)$memory[1];
+        }
+        if ($lxc && isset($config['swap']) && $config['swap']>=0 && $config['swap']<=1048576) {
+            $next['swap_mib']=(int)$config['swap'];
+        }
+        if ($syncRate) {
+            $rates=[];
+            foreach ($config as $key=>$nic) {
+                if (!preg_match('/^net\d+$/D',$key)) { continue; }
+                if (!preg_match('/(?:^|,)rate=([^,]+)/',$nic,$match)) { $rates[]=0; }
+                elseif (is_numeric($match[1])) { $rates[]=(float)$match[1]; }
+                else { $rates=[]; break; }
+            }
+            // WHMPVE splits one aggregate limit equally across the NICs.
+            if (count(array_unique($rates))===1) {
+                $mbps=round(array_sum($rates)*8*1048576/1000000,3);
+                if ($mbps<=100000 && ($mbps>0 || !$rates[0])) { $next['bandwidth_mbps']=$mbps; }
+            }
+        }
+        $inventory=Util::unpack($instance['disks']);
+        if ($inventory) {
+            $vmid=(int)$instance['vmid'];
+            Disks::ownedVolumes($instance,$config,$vmid);
+            $indexes=array_flip(array_column($spec['data_disks'] ?? [],'id'));
+            foreach ($inventory as $key=>$disk) {
+                if ((int)$disk['vmid']!==$vmid) { return $spec; }
+                $size=Disks::size(Pve::sizeGib($config[$disk['slot']]));
+                if ($size<=$disk['size_gib']) { continue; }
+                $inventory[$key]['size_gib']=$size;
+                if (!$disk['id']) { $next['disk_gib']=max($size,$spec['disk_gib']); }
+                elseif (isset($indexes[$disk['id']])) {
+                    $index=$indexes[$disk['id']];
+                    $next['data_disks'][$index]['size_gib']=max($size,$spec['data_disks'][$index]['size_gib']);
+                }
+            }
+        }
+        if ($next==$spec && $hostname===$instance['hostname']) { return $spec; }
+        return DB::connection()->transaction(function() use($instance,$hostname,$spec,$next,$inventory) {
+            $query=DB::table('mod_whmpve_instances')->where('id',$instance['id']);
+            $current=(array)$query->lockForUpdate()->first();
+            foreach (['server_id','service_id','uuid','vmid','lifecycle','hostname','applied','disks'] as $field) {
+                if (($current[$field] ?? null)!==$instance[$field]) { return $spec; }
+            }
+            $tasks=DB::table('mod_whmpve_tasks')->where('service_id',$instance['service_id']);
+            if ((clone $tasks)->whereIn('status',['queued','running'])->exists()) { return $spec; }
+            // A failed write can still be retried with its original configuration revision.
+            if ($current['last_error'] && $tasks->whereIn('action',['edit_config','addon_apply','change_package','traffic','traffic_reset'])
+                ->orderByDesc('id')->value('status')==='failed') { return $spec; }
+            $updates=['hostname'=>$hostname,'applied'=>Util::json($next),'updated_at'=>Util::now()];
+            if ($inventory) { $updates['disks']=Util::json($inventory); }
+            $query->update($updates);
+            return $next;
+        });
+    }
+
     public static function editable(string $lifecycle,string $status,?string $reason): bool
     {
         return ($lifecycle==='active' && $status==='Active')
@@ -48,10 +120,14 @@ final class InstanceConfig
     public static function edit(array $input,array $spec): array
     {
         if (array_key_exists('traffic_gb',$input)) { $spec['traffic_gb']=Traffic::quota($input['traffic_gb']); }
-        foreach (['cores'=>[1,128,Lang::text('ui.cpu_cores')],'memory_mib'=>[32,1048576,Lang::text('ui.memory_mib')],
-            'bandwidth_mbps'=>[0,100000,Lang::text('ui.bandwidth_mbps')]] as $key=>[$min,$max,$label]) {
+        foreach (['cores'=>[1,128,Lang::text('ui.cpu_cores')],'memory_mib'=>[32,1048576,Lang::text('ui.memory_mib')]] as $key=>[$min,$max,$label]) {
             $spec[$key]=Util::integer($input[$key] ?? null,$min,$max,$label);
         }
+        $rate=$input['bandwidth_mbps'] ?? null;
+        if (!is_numeric($rate) || !is_finite((float)$rate) || $rate<0 || $rate>100000 || ($rate>0 && $rate<0.001)) {
+            throw new Fault(Lang::text('message.range_required',['field'=>Lang::text('ui.bandwidth_mbps'),'min'=>0,'max'=>100000]));
+        }
+        $spec['bandwidth_mbps']=round((float)$rate,3);
         $limit=$input['cpu_limit'] ?? null;
         if (!is_numeric($limit) || !is_finite((float)$limit) || $limit<.1 || $limit>$spec['cores']) {
             throw Fault::localized('message.enter_a_cpu_limit_between_0_1');

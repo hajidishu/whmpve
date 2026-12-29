@@ -220,6 +220,8 @@ pveum acl modify /vms/9000 --tokens 'whmpve@pve!whmcs' --roles PVETemplateUser
 
 ![WHMCS 自动化设置，红框指向系统 Cron 入口](images/install/whmcs-cron.png)
 
+在 PVE 修改 VPS 配置后，等 WHMCS Cron 采集到该实例，再刷新客户区。WHMPVE 会同步主机名、单插槽 CPU 核数与限制、内存、LXC Swap、已登记磁盘的扩容和各网卡相同的带宽限制。流量超额期间会保留原带宽。请在 WHMPVE 中管理 IP 分配。同步仅更新该实例的规格，套餐与续费价格保持原值。
+
 ## 5. 在 WHMPVE 添加服务器
 
 1. 打开「附加模块 → WHMPVE → 服务器」，点「添加服务器」。

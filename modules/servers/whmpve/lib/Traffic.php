@@ -178,8 +178,13 @@ final class Traffic
             $last=(int)$instance->id;
             $instance=(array)$instance; $service=(int)$instance['service_id'];
             try {
-                $row=self::sample($instance,$pve); $spec=Util::unpack($instance['applied'] ?: $instance['desired']);
+                $owned=$pve->owned($instance) ?: throw Fault::localized('message.could_not_find_the_instance_for_traffic');
+                $row=self::record($instance,$pve->request('GET',$owned['path'].'/status/current'));
+                $spec=Util::unpack($instance['applied'] ?: $instance['desired']);
                 $target=self::target($spec,$row);
+                try {
+                    $spec=InstanceConfig::sync($instance,$spec,$owned['config'],$target==='normal' && $row['restriction']==='normal');
+                } catch (\Throwable $e) { Util::log($e->getMessage(),$server,$service); }
                 if ($target===$row['restriction'] && $target!=='throttled') { continue; }
                 if (DB::table('mod_whmpve_tasks')->where('service_id',$service)->whereIn('status',['queued','running'])->exists()) { continue; }
                 $reset=(int)($row['reset_invoice'] ?? 0);
